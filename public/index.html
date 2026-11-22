@@ -1,0 +1,96 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CampusNotify</title>
+<style>
+:root{--bg:#f5f7fb;--card:#fff;--tx:#14213d;--mu:#5b6785;--ac:#3b4cca;--bd:#dde3f0;--ok:#157347;--er:#b42318;--wn:#9a6700}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1630;--card:#16213f;--tx:#e8ecf8;--mu:#9aa6c8;--ac:#8c9bff;--bd:#2a3760;--ok:#5fd39a;--er:#ff8a80;--wn:#f5c451}input[type="date"],input[type="time"]{color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--tx)}
+header{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--bd)}
+header b{color:var(--ac);font-size:18px}nav{display:flex;flex-wrap:wrap;gap:4px}nav a{padding:4px 10px;border-radius:6px;color:var(--tx);text-decoration:none}nav a.on,nav a:hover{background:var(--ac);color:#fff}
+main{max-width:1000px;margin:0 auto;padding:16px}.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:12px 14px;margin:10px 0}
+h2{margin:6px 0 10px}h3{margin:4px 0}.mu{color:var(--mu);font-size:13px}.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+input,select,textarea,button{font:inherit;padding:6px 9px;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--tx)}textarea{width:100%}label{display:block;margin:6px 0 2px;font-size:13px;color:var(--mu)}
+button{background:var(--ac);color:#fff;border:0;cursor:pointer}button.s{background:transparent;color:var(--ac);border:1px solid var(--ac)}
+.tag{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;border:1px solid var(--bd)}.sent{color:var(--ok)}.failed{color:var(--er)}.scheduled,.queued,.retrying{color:var(--wn)}
+.err{color:var(--er)}.ok{color:var(--ok)}.banner{background:var(--card);border:1px dashed var(--ac);padding:6px 12px;margin:8px 0;border-radius:8px;font-size:13px}
+.tw{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid var(--bd);padding:4px 6px;text-align:left;white-space:nowrap}
+</style></head><body>
+<header><b>CampusNotify</b><nav id="nav"></nav><span id="who" class="mu" style="margin-left:auto"></span></header>
+<main id="app"></main>
+<script>
+const $=s=>document.querySelector(s),e=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let me=null,token=sessionStorage.getItem('cn_t');
+const IST=t=>t?new Date(t).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'short'})+' IST':'-';
+const toLocal=t=>t?new Date(Date.parse(t)+19800000).toISOString().slice(0,16):'';
+const fromLocal=v=>v?new Date(v+':00+05:30').toISOString():'';
+async function api(p,m='GET',b){const r=await fetch('/api/'+p,{method:m,headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:b?JSON.stringify(b):undefined});
+  const j=await r.json();if(!r.ok)throw new Error(j.error||'Request failed');return j}
+const st=s=>`<span class="tag ${e(s)}">${e(s)}</span>`;
+const msg=(t,ok)=>{const m=$('#msg');if(m){m.className=ok?'ok':'err';m.textContent=t}};
+const F={event:[['title','Title'],['venue','Venue'],['startAt','Event start (IST)','dt'],['publishAt','Publish at (IST, optional)','dt'],['description','Description','ta']],
+ paper:[['title','Title'],['authors','Authors'],['summary','Summary','ta'],['link','Link (optional)'],['tags','Tags (comma-separated)'],['publishAt','Publish at (IST, optional)','dt']],
+ notice:[['title','Title'],['body','Notice','ta'],['course','Course (e.g. CSE)'],['semester','Semester','num'],['section','Section'],['classTime','Class time (optional)','time'],['publishAt','Publish at (IST, optional; blank = publish now)','dt']],
+ profile:[['name','Name'],['course','Course'],['semester','Semester','num'],['year','Year of study','num'],['section','Section']]};
+const PL={event:'events',paper:'papers',notice:'notices'};
+function form(type,item,id){return `<form onsubmit="return save(event,'${type}','${id||''}')">`+F[type].map(([k,l,t])=>{let v=item?item[k]:'';if(Array.isArray(v))v=v.join(', ');
+ const n=`name="${k}" `,local=t==='dt'?toLocal(v):'';return `<label>${l}</label>`+(t==='ta'?`<textarea ${n}rows="3">${e(v)}</textarea>`:t==='dt'?`<div class="row"><input name="${k}Date" type="date" value="${local.slice(0,10)}" aria-label="${l} date" ${type==='event'&&k==='startAt'?'required':''}><input name="${k}Time" type="time" value="${local.slice(11)}" aria-label="${l} time" ${type==='event'&&k==='startAt'?'required':''}></div>`:`<input ${n}${t==='num'?'type="number"':t==='time'?'type="time"':''}value="${e(v)}">`)}).join('')+
+ `<div class="row" style="margin-top:10px"><button>${id?'Save correction':'Publish'}</button>${id?'':'<button type="button" class="s" onclick="save(event,\''+type+'\',\'\',true)">Save as draft</button>'}<span id="msg"></span></div></form>`}
+async function save(ev,type,id,draft){ev.preventDefault();const f=ev.target.closest('form')||ev.target.form;const b={};
+ for(const el of f.elements)if(el.name&&!/^(startAt|publishAt)(Date|Time)$/.test(el.name))b[el.name]=el.value;
+ for(const k of ['startAt','publishAt']){const dateField=f.elements.namedItem(`${k}Date`),timeField=f.elements.namedItem(`${k}Time`);if(!dateField)continue;const d=dateField.value,t=timeField.value;
+  if((d&&!t)||(!d&&t)||(k==='startAt'&&(!d||!t))){msg(`Please enter both a date and a time for the ${k==='startAt'?'event start':'publish time'}.`);return false}
+  b[k]=d?fromLocal(`${d}T${t}`):''}
+ if(draft)b.draft=true;
+ try{if(type==='profile'){me=await api('profile','PUT',b);msg('Profile saved',1);location.hash='#/events';return false}
+  await api(PL[type]+(id?'/'+id:''),id?'PUT':'POST',b);msg(id?'Correction saved; reminders/publication re-scheduled':'Saved',1);if(!id){f.reset();render()}}catch(x){msg(x.message)}return false}
+const NAV={student:[['events','Events'],['papers','Research Papers'],['classes','Class Notices'],['edit/profile','My Profile']],
+ teacher:[['teacher','Teacher Dashboard']],club:[['club','Club Dashboard']],admin:[['admin','Admin'],['teacher','Notices'],['club','Events & Papers']]};
+function nav(){const l=me?[...NAV[me.role]]:[];l.push(['howto','How to use']);$('#nav').innerHTML=l.map(([h,t])=>`<a href="#/${h}" class="${location.hash==='#/'+h?'on':''}">${t}</a>`).join('');
+ $('#who').innerHTML=me?`${e(me.emailHint)} · ${e(me.role)} <a href="#" onclick="logout()">Sign out</a>`:''}
+function logout(){token=null;me=null;sessionStorage.removeItem('cn_t');location.hash='#/login';render()}
+const PAGES={
+ async login(){return `<div class="card"><h2>Sign in</h2><div class="banner">Lab mode: demo OTP is <b>123456</b>. No real SMS/email is sent. Try student1@, teacher1@, club1@, admin@ <i>bmsce.ac.in</i>, or a new @bmsce.ac.in ID (needs mobile).</div>
+  <form onsubmit="return doLogin(event)"><label>College Gmail ID</label><input name="email" placeholder="student1@bmsce.ac.in" required><label>Mobile (new students; synthetic number)</label><input name="mobile" placeholder="9000000010">
+  <label>Demo OTP</label><input name="otp" value="123456"><div class="row" style="margin-top:10px"><button>Verify &amp; sign in</button><span id="msg"></span></div></form></div>`},
+ async 'edit/profile'(){return `<div class="card"><h2>${me.profileComplete?'Edit profile':'Complete your profile'}</h2><p class="mu">Used to target class notices and interest selection.</p>${form('profile',me.profile)}</div>`},
+ async events(){const a=await api('events');return `<h2>Upcoming College Events</h2>`+(a.map(v=>`<div class="card"><div class="row"><h3>${e(v.title)}</h3>${st(v.status)}</div><div class="mu">${IST(v.startAt)} · ${e(v.venue)} · by ${e(v.ownerName)} · ${v.interestedCount} interested</div><p>${e(v.description)}</p>
+  <button class="${v.interested?'s':''}" onclick="interest('${v.id}',${!v.interested})">${v.interested?'✓ Interested (tap to opt out)':'Interested / Opt-In'}</button> <span class="mu">${v.interested?'Reminders: 5h, 1h, 30m, 10m before start':''}</span></div>`).join('')||'<p>No events.</p>')},
+ async papers(){const q=($('#q')||{}).value||'';const a=await api('papers?q='+encodeURIComponent(q));return `<h2>Research Papers</h2><input id="q" placeholder="Search title, author, tag…" value="${e(q)}" oninput="clearTimeout(window._d);window._d=setTimeout(render,250)">`+
+  a.map(v=>`<div class="card"><h3>${e(v.title)}</h3><div class="mu">${e(v.authors)} · ${e(v.ownerName)}</div><p>${e(v.summary)}</p>${(v.tags||[]).map(t=>`<span class="tag">${e(t)}</span> `).join('')}${v.link?` <a href="${e(v.link)}" target="_blank" rel="noopener">Read</a>`:''}</div>`).join('')},
+ async classes(){const all=location.hash.endsWith('?all');const a=await api('notices'+(all?'?all=1':''));const g={};a.forEach(n=>(g[n.ownerName]=g[n.ownerName]||[]).push(n));
+  return `<h2>Teacher Classes &amp; Section Notifications</h2><p class="mu">${all?'All sections':`Your section: ${e(me.profile?.course)} Y${e(me.profile?.year)} S${e(me.profile?.semester)} ${e(me.profile?.section)}`} · <a href="#/classes${all?'':'?all'}">${all?'Only my section':'Show all sections'}</a></p>`+
+  (Object.entries(g).map(([t,l])=>`<div class="card"><h3>${e(t)}</h3>`+l.map(n=>`<p><b>${e(n.title)}</b> <span class="tag">${e(n.course)} S${n.semester} ${e(n.section)}</span>${n.classTime?` <span class="mu">Class time: ${e(n.classTime)}</span>`:''}<br>${e(n.body)}</p>`).join('')+'</div>').join('')||'<p>No notices for you yet.</p>')},
+ async teacher(){return manage(['notice','event','paper'],'Teacher Dashboard — class notices & events')},
+ async club(){return manage(['event','paper'],'College Club Dashboard')},
+ async admin(){const[u,t,d,l,ad,ev,pp,nt]=await Promise.all(['admin/users','admin/tasks','admin/deliveries','admin/logs','adapters','events','papers','notices'].map(x=>api(x)));
+  const T=(h,rows)=>`<div class="tw"><table><tr>${h.map(x=>`<th>${x}</th>`).join('')}</tr>${rows.join('')}</table></div>`;
+  return `<h2>Administrator Dashboard</h2><div class="card"><h3>Test clock &amp; dispatch</h3><p class="mu">Now (sim): ${IST(t.now)} · offset ${t.clockOffsetMin} min · failures queued: ${t.failNext}</p><div class="row">
+  ${[10,30,60,300].map(m=>`<button class="s" onclick="adm('clock',{minutes:${m}})">+${m>=60?m/60+'h':m+'m'}</button>`).join('')}<button class="s" onclick="adm('clock',{reset:1})">Reset clock</button><button onclick="adm('tick')">Run scheduler tick</button>
+  <button class="s" onclick="adm('failnext',{count:1})">Fail next dispatch ×1</button><button class="s" onclick="adm('failnext',{count:3})">×3 (exhaust retries)</button></div><span id="msg"></span></div>
+  <div class="card"><h3>Roles</h3>${T(['User','Role','Set role'],u.map(x=>`<tr><td>${e(x.emailHint)} (${x.id})</td><td>${x.role}</td><td><select onchange="role('${x.id}',this.value)">${['student','teacher','club','admin'].map(r=>`<option ${r===x.role?'selected':''}>${r}</option>`).join('')}</select></td></tr>`))}</div>
+  <div class="card"><h3>System-wide content</h3><p>${ev.length} events · ${pp.length} papers · ${nt.length} notices. Failed: ${[...ev,...pp,...nt].filter(i=>i.status==='failed').length}</p>${T(['Type','Title','Status','v','Updated'],[...ev,...pp,...nt].map(i=>`<tr><td>${i.type}</td><td>${e(i.title)}</td><td>${st(i.status)}</td><td>${i.version}</td><td>${IST(i.updatedAt)}</td></tr>`))}</div>
+  <div class="card"><h3>Tasks (idempotency key · attempts)</h3>${T(['Task','Kind','Ref','Due','Status','Attempts','Idempotency key',''],t.tasks.map(x=>`<tr><td>${x.id}</td><td>${x.kind}${x.milestone?' '+x.milestone+'m':''}</td><td>${x.refId}</td><td>${IST(x.dueAt)}</td><td>${st(x.status)}</td><td>${x.attempts}</td><td>${e(x.idemKey)}</td><td><button class="s" onclick="adm('trigger',{taskId:'${x.id}'})">Trigger</button></td></tr>`))}</div>
+  <div class="card"><h3>Delivery records (simulated)</h3>${T(['ID','Kind','Channel','Audience','Preview','Processed'],d.map(x=>`<tr><td>${x.id}</td><td>${x.kind}</td><td>${x.channel}</td><td>${e(x.audience)}</td><td>${e(x.preview)}</td><td>${IST(x.processedAt)}</td></tr>`))}</div>
+  <div class="card"><h3>Structured logs</h3>${T(['Time','Event','Task','Item','Attempt','Idempotency','Outcome'],l.map(x=>`<tr><td>${IST(x.ts)}</td><td>${x.evt}</td><td>${x.taskId||''}</td><td>${x.itemId||''}</td><td>${x.attempt??''}</td><td>${x.idempotency||''}</td><td>${x.outcome||''}</td></tr>`))}</div>
+  <div class="card"><h3>Native cloud vs local/emulated</h3>${T(['Area','Native cloud service','Local adapter here','Mode'],ad.map(x=>`<tr><td>${x.area}</td><td>${x.native}</td><td>${x.local}</td><td><b>${x.mode}</b></td></tr>`))}</div>`},
+ async howto(){return `<div class="card"><h2>How to use CampusNotify</h2><div class="banner">All data is synthetic. Notifications are <b>simulated</b> (shown as previews/logs) — nothing is sent externally. Times are stored in UTC and shown in IST.</div>
+  <h3>Students</h3><p>Sign in with your college ID + mobile + demo OTP 123456. Fill in your profile (name, semester, year, course, section). Open <b>Events</b> and tap <b>Interested</b> to get reminders 5h, 1h, 30m and 10m before start. Browse <b>Research Papers</b> (search/filter) and <b>Class Notices</b> for your section.</p>
+  <h3>Teachers</h3><p>Use the Teacher Dashboard to publish a class notice for a course/semester/section. Class time is optional. Leave <b>Publish at</b> blank to publish now; a future publish time keeps the notice hidden from students until then. Use <b>Edit</b> to correct a notice — it is re-scheduled and students get the corrected version once.</p>
+  <h3>College clubs</h3><p>Publish events and research papers; edit them any time. Changing an event's start time re-schedules reminders for everyone who opted in.</p>
+  <h3>Administrators</h3><p>Grant roles, watch tasks, deliveries and logs, and run the test scenarios below.</p>
+  <h3>Demo scenarios (as admin + student1)</h3><ol><li>As student1, opt in to “Cloud Hack Night” (starts in ~6h).</li><li>As admin, click <b>+1h</b>: the 5h reminder is delivered (simulated). Keep clicking <b>+30m</b>/<b>+1h</b> to see 1h, 30m, 10m.</li>
+  <li><b>Idempotency:</b> in Tasks, click <b>Trigger</b> on a sent task repeatedly — logs show <code>duplicate_suppressed</code>, no new delivery.</li><li><b>Retries:</b> click <b>Fail next ×3</b>, publish an item, then advance the clock 2m and 6m: attempts 1→2→3, then terminal <code>failed</code>.</li></ol></div>`}};
+async function doLogin(ev){ev.preventDefault();const b=Object.fromEntries(new FormData(ev.target));try{const r=await api('login','POST',b);token=r.token;sessionStorage.setItem('cn_t',token);me=r.user;
+  location.hash=me.role==='student'?(me.profileComplete?'#/events':'#/edit/profile'):me.role==='admin'?'#/admin':me.role==='teacher'?'#/teacher':'#/club';render()}catch(x){msg(x.message)}return false}
+async function manage(types,title){let h=`<h2>${title}</h2>`;for(const t of types){const a=await api(PL[t]);h+=`<div class="card"><h3>New ${t}</h3>${form(t)}</div><h3>Your ${PL[t]}</h3>`+
+  (a.map(i=>`<div class="card row"><div><b>${e(i.title)}</b> ${st(i.status)} <span class="mu">v${i.version} · updated ${IST(i.updatedAt)}${i.publishAt?' · publish '+IST(i.publishAt):''}</span></div><a style="margin-left:auto" href="#/edit/${t}/${i.id}">Edit</a></div>`).join('')||'<p class="mu">None yet.</p>')}return h}
+async function editPage(t,id){const i=await api(PL[t]+'/'+id);return `<div class="card"><h2>Correct ${t}</h2><p class="mu">Version ${i.version} · last updated ${IST(i.updatedAt)} · status ${e(i.status)}. Saving bumps the version and re-schedules publication${t==='event'?' and reminders':''}.</p>${form(t,i,id)}</div>`}
+async function interest(id,on){try{await api('events/'+id+'/interest','POST',{on});render()}catch(x){alert(x.message)}}
+async function adm(p,b){try{const r=await api('admin/'+p,'POST',b||{});await render();msg(JSON.stringify(r),1)}catch(x){msg(x.message)}}
+async function role(id,r){try{await api(`admin/users/${id}/role`,'PUT',{role:r});render()}catch(x){alert(x.message);render()}}
+async function render(){const h=(location.hash||'#/').slice(2).split('?')[0];
+  if(token&&!me)try{me=await api('me')}catch{token=null}
+  nav();if(!me&&h!=='howto'){location.hash='#/login';return $('#app').innerHTML=await PAGES.login()}
+  if(me&&me.role==='student'&&!me.profileComplete&&h!=='edit/profile'&&h!=='howto'){location.hash='#/edit/profile';return}
+  try{let p=h.match(/^edit\/(event|paper|notice)\/([\w-]+)$/);$('#app').innerHTML=p?await editPage(p[1],p[2]):await(PAGES[h]||PAGES[me?{student:'events',teacher:'teacher',club:'club',admin:'admin'}[me.role]:'login'])();
+  const q=$('#q');if(q&&h==='papers'){q.focus();q.setSelectionRange(q.value.length,q.value.length)}}catch(x){$('#app').innerHTML=`<p class="err">${e(x.message)}</p>`}}
+addEventListener('hashchange',render);render();
+</script></body></html>

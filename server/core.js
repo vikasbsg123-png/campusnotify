@@ -1,0 +1,163 @@
+'use strict';
+// CampusNotify core: validation, scheduling, idempotency, bounded retries, traceable logs.
+// LOCAL ADAPTERS (emulate): in-memory store ~ Firestore, tick() ~ Cloud Scheduler+Pub/Sub/Cloud Tasks,
+// run() ~ Cloud Run worker, log() ~ Cloud Logging, test clock ~ lab fast-forward.
+const crypto = require('crypto');
+const MILESTONES = [300, 60, 30, 10];            // minutes before event start
+const CHANNELS = { 300: 'email-sim', 60: 'whatsapp-sim', 30: 'sms-sim', 10: 'push-sim' };
+const MAX_ATTEMPTS = 3, BACKOFF_MIN = [0, 1, 5]; // minutes before attempt n+1
+const DEMO_OTP = '123456';
+const gid = p => p + '_' + crypto.randomBytes(4).toString('hex');
+class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+const bad = m => new HttpError(400, m);
+const EMAIL = /^[a-z0-9._-]+@bmsce\.ac\.in$/i, MOBILE = /^[6-9]\d{9}$/, SENSITIVE = /pass|secret|token|email|mobile|phone|otp/i;
+const str = (v, f, min, max) => { const x = typeof v === 'string' ? v.trim() : ''; if (x.length < min || x.length > max) throw bad(`${f} must be ${min}-${max} characters`); return x; };
+const int = (v, f, min, max) => { const n = Number(v); if (!Number.isInteger(n) || n < min || n > max) throw bad(`${f} must be an integer ${min}-${max}`); return n; };
+const date = (v, f) => { const t = Date.parse(v); if (!v || isNaN(t)) throw bad(`${f} must be a valid date-time`); return new Date(t).toISOString(); };
+const opt = (v, f) => (v ? date(v, f) : null);
+const V = {
+  profile: b => ({ name: str(b.name, 'name', 2, 60), semester: int(b.semester, 'semester', 1, 8), year: int(b.year, 'year', 1, 4), course: str(b.course, 'course', 2, 40), section: str(b.section, 'section', 1, 3).toUpperCase() }),
+  event: (b, now, creating) => {
+    const startAt = date(b.startAt, 'startAt'); if (creating && Date.parse(startAt) <= now) throw bad('startAt must be in the future');
+    const publishAt = opt(b.publishAt, 'publishAt'); if (publishAt && Date.parse(publishAt) > Date.parse(startAt)) throw bad('publishAt must be before startAt');
+    return { title: str(b.title, 'title', 3, 100), venue: str(b.venue, 'venue', 2, 80), description: str(b.description || '-', 'description', 1, 500), startAt, publishAt };
+  },
+  paper: b => { const link = b.link ? String(b.link).trim() : ''; if (link && !/^https?:\/\//.test(link)) throw bad('link must start with http(s)://');
+    return { title: str(b.title, 'title', 3, 150), authors: str(b.authors, 'authors', 2, 120), summary: str(b.summary, 'summary', 10, 600), link,
+      tags: Array.isArray(b.tags) ? b.tags : String(b.tags || '').split(',').map(t => t.trim().toLowerCase()).filter(Boolean).slice(0, 6), publishAt: opt(b.publishAt, 'publishAt') }; },
+  notice: b => {
+    const classTime = b.classTime ? String(b.classTime) : '';
+    if (classTime && !/^([01]\d|2[0-3]):[0-5]\d$/.test(classTime)) throw bad('classTime must be a valid time');
+    return { title: str(b.title, 'title', 3, 100), body: str(b.body, 'body', 3, 600), course: str(b.course, 'course', 2, 40),
+      semester: int(b.semester, 'semester', 1, 8), section: str(b.section, 'section', 1, 3).toUpperCase(), classTime: classTime || null, publishAt: opt(b.publishAt, 'publishAt') };
+  },
+};
+const PERMS = { event: ['club', 'teacher', 'admin'], paper: ['club', 'teacher', 'admin'], notice: ['teacher', 'admin'] };
+
+function createCore({ seed = true, quiet = false } = {}) {
+  const s = { users: [], events: [], papers: [], notices: [], interests: [], tasks: [], deliveries: {}, logs: [], sessions: {}, offsetMs: 0, failNext: 0 };
+  const coll = { event: s.events, paper: s.papers, notice: s.notices };
+  const now = () => Date.now() + s.offsetMs;
+  const iso = t => new Date(t ?? now()).toISOString();
+  const log = e => { const entry = { ts: iso() }; for (const [k, v] of Object.entries(e)) if (!SENSITIVE.test(k)) entry[k] = v;
+    s.logs.push(entry); if (s.logs.length > 1000) s.logs.shift(); if (!quiet) console.log(JSON.stringify(entry)); return entry; };
+  const pub = u => u && ({ id: u.id, role: u.role, profile: u.profile, profileComplete: !!u.profile || u.role !== 'student', emailHint: u.email.split('@')[0].slice(0, 3) + '***', mobileMasked: u.mobile ? '******' + u.mobile.slice(-2) : null });
+
+  function login(b) {
+    const email = String(b.email || '').trim().toLowerCase();
+    if (!EMAIL.test(email)) throw bad('Use your college Gmail/Workspace ID (name@bmsce.ac.in)');
+    if (String(b.otp) !== DEMO_OTP) throw new HttpError(401, 'Invalid demo OTP (lab mode: use 123456)');
+    let u = s.users.find(x => x.email === email);
+    if (!u) { if (!MOBILE.test(String(b.mobile || ''))) throw bad('A valid 10-digit mobile number is required'); u = { id: gid('u'), email, mobile: String(b.mobile), role: 'student', profile: null }; s.users.push(u); }
+    const token = crypto.randomBytes(24).toString('hex'); s.sessions[token] = u.id;
+    log({ evt: 'login', userId: u.id, role: u.role, outcome: 'ok' });
+    return { token, user: pub(u) };
+  }
+  function auth(token, roles) {
+    const u = s.users.find(x => x.id === s.sessions[token]); if (!u) throw new HttpError(401, 'Not signed in');
+    if (roles && !roles.includes(u.role)) throw new HttpError(403, 'Your role cannot do this'); return u;
+  }
+  function saveProfile(u, b) { if (u.role !== 'student') throw new HttpError(403, 'Only students have profiles'); u.profile = V.profile(b); log({ evt: 'profile_saved', userId: u.id }); return pub(u); }
+  function setRole(admin, userId, role) {
+    if (!['student', 'teacher', 'club', 'admin'].includes(role)) throw bad('Unknown role');
+    const u = s.users.find(x => x.id === userId); if (!u) throw new HttpError(404, 'User not found'); if (u.id === admin.id) throw bad('Admins cannot change their own role');
+    const from = u.role; u.role = role; log({ evt: 'role_changed', actorId: admin.id, userId, from, to: role }); return pub(u);
+  }
+
+  const find = (type, id) => { const i = coll[type].find(x => x.id === id); if (!i) throw new HttpError(404, type + ' not found'); return i; };
+  function createItem(type, u, b) {
+    if (!PERMS[type].includes(u.role)) throw new HttpError(403, `Role ${u.role} cannot publish ${type}s`);
+    const f = V[type](b, now(), true);
+    const item = { id: gid(type.slice(0, 2)), type, ...f, ownerId: u.id, ownerName: u.profile?.name || u.email.split('@')[0], version: 1, createdAt: iso(), updatedAt: iso(), status: 'draft', history: [{ at: iso(), by: u.id, version: 1, change: 'created' }] };
+    coll[type].push(item); log({ evt: 'item_created', type, itemId: item.id, actorId: u.id });
+    if (!b.draft) schedule(item); return item;
+  }
+  function updateItem(type, id, u, b) {
+    const item = find(type, id); if (item.ownerId !== u.id && u.role !== 'admin') throw new HttpError(403, 'Only the owner or an admin can edit this');
+    Object.assign(item, V[type](b, now(), false)); item.version++; item.updatedAt = iso();
+    item.history.push({ at: iso(), by: u.id, version: item.version, change: 'corrected' }); log({ evt: 'item_updated', type, itemId: id, version: item.version, actorId: u.id });
+    if (item.status !== 'draft' || b.publish) schedule(item); return item;
+  }
+  function schedule(item) {
+    cancel(t => t.kind === 'publish' && t.refId === item.id);
+    const dueAt = item.publishAt && Date.parse(item.publishAt) > now() ? Date.parse(item.publishAt) : now();
+    item.status = dueAt <= now() ? 'queued' : 'scheduled';
+    s.tasks.push({ id: gid('t'), kind: 'publish', refType: item.type, refId: item.id, idemKey: `publish:${item.id}:v${item.version}`, dueAt: iso(dueAt), attempts: 0, status: 'scheduled', nextAttemptAt: null, createdAt: iso() });
+    log({ evt: 'scheduled', type: item.type, itemId: item.id, status: item.status, dueAt: iso(dueAt) });
+    if (item.type === 'event') { cancel(t => t.kind === 'reminder' && t.refId === item.id); s.interests.filter(i => i.eventId === item.id).forEach(i => makeReminders(item, i.userId)); }
+    tick();
+  }
+  function cancel(pred) { for (const t of s.tasks) if (['scheduled', 'retrying'].includes(t.status) && pred(t)) { t.status = 'cancelled'; log({ evt: 'task_cancelled', taskId: t.id, kind: t.kind, itemId: t.refId }); } }
+  function makeReminders(ev, userId) {
+    for (const m of MILESTONES) {
+      const dueAt = Date.parse(ev.startAt) - m * 60000, key = `reminder:${ev.id}:${userId}:${m}:${ev.startAt}`;
+      if (dueAt <= now()) { log({ evt: 'reminder_skipped_past', itemId: ev.id, userId, milestone: m }); continue; }
+      if (s.tasks.some(t => t.idemKey === key && t.status !== 'cancelled')) continue;
+      s.tasks.push({ id: gid('t'), kind: 'reminder', refType: 'event', refId: ev.id, userId, milestone: m, idemKey: key, dueAt: iso(dueAt), attempts: 0, status: 'scheduled', nextAttemptAt: null, createdAt: iso() });
+    }
+  }
+  function setInterest(u, eventId, on) {
+    if (u.role !== 'student') throw new HttpError(403, 'Only students can opt in');
+    const ev = find('event', eventId); if (ev.status !== 'sent') throw bad('Event is not published yet');
+    const has = s.interests.findIndex(i => i.userId === u.id && i.eventId === eventId);
+    if (on && has < 0) { s.interests.push({ userId: u.id, eventId, at: iso() }); makeReminders(ev, u.id); }
+    if (!on && has >= 0) { s.interests.splice(has, 1); cancel(t => t.kind === 'reminder' && t.refId === eventId && t.userId === u.id); }
+    log({ evt: 'interest', userId: u.id, itemId: eventId, interested: !!on }); return { interested: !!on };
+  }
+
+  // Worker: idempotent, bounded retries, terminal failure.
+  function run(task) {
+    if (task.status === 'cancelled') return 'cancelled';
+    const base = { taskId: task.id, kind: task.kind, itemId: task.refId, idemKey: task.idemKey };
+    if (s.deliveries[task.idemKey]?.outcome === 'sent') { task.status = 'sent'; log({ ...base, evt: 'delivery', attempt: task.attempts, idempotency: 'duplicate_suppressed', outcome: 'skipped' }); return 'duplicate'; }
+    task.attempts++; task.status = 'queued'; task.nextAttemptAt = null;
+    const item = coll[task.refType].find(x => x.id === task.refId);
+    const channel = task.kind === 'reminder' ? CHANNELS[task.milestone] : 'announcement-feed-sim';
+    let ok = true; if (s.failNext > 0) { s.failNext--; ok = false; }
+    const out = { ...base, evt: 'delivery', channel, attempt: task.attempts, scheduledFor: task.dueAt, idempotency: 'first_seen' };
+    if (ok) {
+      let preview, audience;
+      if (task.kind === 'publish') { item.status = 'sent'; audience = item.type === 'notice' ? `${item.course}/S${item.semester}/${item.section}` : 'all-students';
+        const n = s.users.filter(u => u.role === 'student' && (item.type !== 'notice' || (u.profile && u.profile.course.toLowerCase() === item.course.toLowerCase() && u.profile.semester === item.semester && u.profile.section === item.section))).length;
+        out.audienceCount = n; preview = `[SIMULATED] New ${item.type}: ${item.title}`; }
+      else { const m = task.milestone; audience = 'user:' + task.userId; preview = `[SIMULATED] "${item.title}" starts in ${m >= 60 ? m / 60 + 'h' : m + ' min'}`; }
+      s.deliveries[task.idemKey] = { id: gid('d'), idemKey: task.idemKey, taskId: task.id, kind: task.kind, itemId: task.refId, userId: task.userId || null, channel, audience, preview, outcome: 'sent', processedAt: iso(), attempts: task.attempts };
+      task.status = 'sent'; log({ ...out, audience, outcome: 'sent' }); return 'sent';
+    }
+    if (task.attempts >= MAX_ATTEMPTS) { task.status = 'failed'; if (task.kind === 'publish') item.status = 'failed'; log({ ...out, outcome: 'failed_terminal' }); return 'failed'; }
+    task.status = 'retrying'; task.nextAttemptAt = iso(now() + BACKOFF_MIN[task.attempts] * 60000); log({ ...out, outcome: 'retry_scheduled', nextAttemptAt: task.nextAttemptAt }); return 'retry';
+  }
+  function tick() { const t = now(); let n = 0;
+    for (const task of s.tasks) if (['scheduled', 'retrying'].includes(task.status) && Date.parse(task.dueAt) <= t && (!task.nextAttemptAt || Date.parse(task.nextAttemptAt) <= t)) { run(task); n++; }
+    return n; }
+  function trigger(taskId) { const t = s.tasks.find(x => x.id === taskId); if (!t) throw new HttpError(404, 'Task not found'); return run(t); }
+  function advance(min) { s.offsetMs += Number(min) * 60000; log({ evt: 'clock_advanced', minutes: Number(min) }); return tick(); }
+
+  function decorate(i, u) { if (i.type !== 'event') return i; return { ...i, interested: s.interests.some(x => x.userId === u.id && x.eventId === i.id), interestedCount: s.interests.filter(x => x.eventId === i.id).length }; }
+  function list(type, u, q = {}) {
+    let a = coll[type];
+    if (u.role === 'student' || q.scope === 'public') {
+      a = a.filter(i => i.status === 'sent'); const p = u.profile || {};
+      if (type === 'notice' && !q.all && u.role === 'student') a = a.filter(i => i.course.toLowerCase() === (p.course || '').toLowerCase() && i.semester === p.semester && i.section === p.section);
+    } else if (u.role !== 'admin') a = a.filter(i => i.ownerId === u.id);
+    if (q.q) { const k = q.q.toLowerCase(); a = a.filter(i => JSON.stringify([i.title, i.authors, i.summary, i.tags, i.ownerName]).toLowerCase().includes(k)); }
+    if (q.tag) a = a.filter(i => (i.tags || []).includes(q.tag.toLowerCase()));
+    return a.map(i => decorate(i, u)).sort((x, y) => (x.startAt || x.createdAt).localeCompare(y.startAt || y.createdAt));
+  }
+
+  if (seed) { // synthetic data only (mobiles are fake 90000000xx)
+    const mk = (email, role, mobile, profile) => s.users.push({ id: gid('u'), email, mobile, role, profile });
+    mk('admin@bmsce.ac.in', 'admin'); mk('teacher1@bmsce.ac.in', 'teacher'); mk('club1@bmsce.ac.in', 'club');
+    const P = (name, section) => ({ name, semester: 5, year: 3, course: 'CSE', section });
+    mk('student1@bmsce.ac.in', 'student', '9000000001', P('Asha Demo', 'A')); mk('student2@bmsce.ac.in', 'student', '9000000002', P('Ravi Demo', 'B')); mk('newstudent@bmsce.ac.in', 'student', '9000000003', null);
+    const by = r => s.users.find(u => u.role === r), h = 3600000;
+    createItem('event', by('club'), { title: 'Cloud Hack Night', venue: 'Auditorium', description: 'Synthetic demo event', startAt: iso(now() + 6 * h) });
+    createItem('event', by('club'), { title: 'DevOps Guest Talk', venue: 'Seminar Hall 2', description: 'Synthetic demo event', startAt: iso(now() + 48 * h) });
+    createItem('paper', by('club'), { title: 'Idempotent Event Pipelines on Serverless', authors: 'Demo Club Research Cell', summary: 'A synthetic summary on exactly-once effects with at-least-once queues.', tags: 'cloud, reliability', link: 'https://example.org/paper1' });
+    createItem('notice', by('teacher'), { title: 'Cloud Lab moved to Lab 3', body: 'Synthetic class notice for the CSE 5th-sem Section A lab.', course: 'CSE', semester: 5, section: 'A' });
+    createItem('notice', by('teacher'), { title: 'DevOps quiz on Friday', body: 'Synthetic notice for Section B.', course: 'CSE', semester: 5, section: 'B', publishAt: iso(now() + 2 * h) });
+  }
+  return { state: s, now, login, auth, saveProfile, setRole, createItem, updateItem, list, setInterest, tick, trigger, advance, run, find, pub, log,
+    setFailNext: n => { s.failNext = int(n, 'count', 0, 20); }, resetClock: () => { s.offsetMs = 0; } };
+}
+module.exports = { createCore, HttpError, MILESTONES, MAX_ATTEMPTS, DEMO_OTP };

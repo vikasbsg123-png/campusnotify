@@ -1,0 +1,1 @@
+{"name":"campusnotify","version":"1.0.0","private":true,"description":"CampusNotify - scheduled announcements (Cloud Computing & DevOps, Project 03)","scripts":{"start":"node server/index.js","test":"node --test test/*.test.js"},"engines":{"node":">=18"},"dependencies":{"react-datepicker":"^9.1.0"}}
