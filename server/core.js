@@ -6,13 +6,21 @@ const crypto = require('crypto');
 const MILESTONES = [300, 60, 30, 10];            // minutes before event start
 const CHANNELS = { 300: 'email-sim', 60: 'whatsapp-sim', 30: 'sms-sim', 10: 'push-sim' };
 const MAX_ATTEMPTS = 3, BACKOFF_MIN = [0, 1, 5]; // minutes before attempt n+1
+const MAX_PDF_BYTES = 5 * 1024 * 1024;
 const DEMO_OTP = '123456';
 const gid = p => p + '_' + crypto.randomBytes(4).toString('hex');
+const BRANCHES = {
+  ee: 'EE', cs: 'CSE', bt: 'BT', aiml: 'AIML', ec: 'EC', ds: 'DS', cy: 'CY',
+  me: 'ME', ar: 'AR', ch: 'CH', csbs: 'CSBS', ce: 'CE', ie: 'IE',
+};
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 const bad = m => new HttpError(400, m);
 const EMAIL = /^[a-z0-9._-]+@bmsce\.ac\.in$/i, MOBILE = /^[6-9]\d{9}$/, SENSITIVE = /pass|secret|token|email|mobile|phone|otp/i;
 const str = (v, f, min, max) => { const x = typeof v === 'string' ? v.trim() : ''; if (x.length < min || x.length > max) throw bad(`${f} must be ${min}-${max} characters`); return x; };
+const optionalStr = (v, f, max) => { if (v === undefined || v === null) return ''; if (typeof v !== 'string') throw bad(`${f} must be text`); const x = v.trim(); if (x.length > max) throw bad(`${f} must be at most ${max} characters`); return x; };
 const int = (v, f, min, max) => { const n = Number(v); if (!Number.isInteger(n) || n < min || n > max) throw bad(`${f} must be an integer ${min}-${max}`); return n; };
+const optionalInt = (v, f, min, max) => v === undefined || v === null || v === '' ? null : int(v, f, min, max);
+const identity = (v, f) => str(v, f, 2, 60).toLowerCase().replace(/[^a-z0-9]/g, '');
 const date = (v, f) => { const t = Date.parse(v); if (!v || isNaN(t)) throw bad(`${f} must be a valid date-time`); return new Date(t).toISOString(); };
 const opt = (v, f) => (v ? date(v, f) : null);
 const V = {
@@ -23,19 +31,39 @@ const V = {
     return { title: str(b.title, 'title', 3, 100), venue: str(b.venue, 'venue', 2, 80), description: str(b.description || '-', 'description', 1, 500), startAt, publishAt };
   },
   paper: b => { const link = b.link ? String(b.link).trim() : ''; if (link && !/^https?:\/\//.test(link)) throw bad('link must start with http(s)://');
-    return { title: str(b.title, 'title', 3, 150), authors: str(b.authors, 'authors', 2, 120), summary: str(b.summary, 'summary', 10, 600), link,
+    const course = optionalStr(b.course, 'branch', 40).toUpperCase();
+    if (course && !Object.values(BRANCHES).includes(course)) throw bad('Choose a valid college branch');
+    const year = optionalInt(b.year, 'year of study', 1, 4), semester = optionalInt(b.semester, 'semester', 1, 8);
+    const section = optionalStr(b.section, 'section', 1).toUpperCase();
+    if (section && !/^[A-Z]$/.test(section)) throw bad('section must be a letter from A to Z');
+    let pdf = {};
+    if (b.pdfData) {
+      const match = String(b.pdfData).match(/^data:application\/pdf;base64,([A-Za-z0-9+/]+={0,2})$/);
+      if (!match) throw bad('Upload a valid PDF file');
+      const bytes = Buffer.from(match[1], 'base64');
+      if (bytes.toString('base64') !== match[1] || bytes.length < 5 || bytes.subarray(0, 5).toString('ascii') !== '%PDF-') throw bad('Uploaded file is not a valid PDF');
+      if (bytes.length > MAX_PDF_BYTES) throw bad('PDF file must be 5 MB or smaller');
+      const pdfName = str(b.pdfName, 'PDF filename', 1, 120);
+      if (!/\.pdf$/i.test(pdfName)) throw bad('PDF filename must end in .pdf');
+      pdf = { pdfName: pdfName.replace(/[\\/:*?"<>|]/g, '_'), pdfData: String(b.pdfData) };
+    } else if (b.pdfName) throw bad('Choose a PDF file to upload');
+    return { title: str(b.title, 'title', 3, 150), authors: optionalStr(b.authors, 'authors', 120), summary: optionalStr(b.summary, 'summary', 600), course, year, semester, section, link, ...pdf,
       tags: Array.isArray(b.tags) ? b.tags : String(b.tags || '').split(',').map(t => t.trim().toLowerCase()).filter(Boolean).slice(0, 6), publishAt: opt(b.publishAt, 'publishAt') }; },
   notice: b => {
     const classTime = b.classTime ? String(b.classTime) : '';
     if (classTime && !/^([01]\d|2[0-3]):[0-5]\d$/.test(classTime)) throw bad('classTime must be a valid time');
-    return { title: str(b.title, 'title', 3, 100), body: str(b.body, 'body', 3, 600), course: str(b.course, 'course', 2, 40),
-      semester: int(b.semester, 'semester', 1, 8), section: str(b.section, 'section', 1, 3).toUpperCase(), classTime: classTime || null, publishAt: opt(b.publishAt, 'publishAt') };
+    const course = str(b.course, 'course', 2, 40).toUpperCase(), semester = int(b.semester, 'semester', 1, 8);
+    const section = str(b.section, 'section', 1, 1).toUpperCase();
+    if (!Object.values(BRANCHES).includes(course)) throw bad('Choose a valid college branch');
+    if (!/^[A-Z]$/.test(section)) throw bad('section must be a letter from A to Z');
+    return { title: str(b.title, 'title', 3, 100), body: str(b.body, 'body', 3, 600), course,
+      semester, section, classTime: classTime || null, publishAt: opt(b.publishAt, 'publishAt') };
   },
 };
 const PERMS = { event: ['club', 'teacher', 'admin'], paper: ['club', 'teacher', 'admin'], notice: ['teacher', 'admin'] };
 
 function createCore({ seed = true, quiet = false } = {}) {
-  const s = { users: [], events: [], papers: [], notices: [], interests: [], tasks: [], deliveries: {}, logs: [], sessions: {}, offsetMs: 0, failNext: 0 };
+  const s = { users: [], events: [], papers: [], notices: [], interests: [], tasks: [], deliveries: {}, logs: [], sessions: {}, loginHistory: [], loginSequence: 0, offsetMs: 0, failNext: 0 };
   const coll = { event: s.events, paper: s.papers, notice: s.notices };
   const now = () => Date.now() + s.offsetMs;
   const iso = t => new Date(t ?? now()).toISOString();
@@ -48,14 +76,98 @@ function createCore({ seed = true, quiet = false } = {}) {
     if (!EMAIL.test(email)) throw bad('Use your college Gmail/Workspace ID (name@bmsce.ac.in)');
     if (String(b.otp) !== DEMO_OTP) throw new HttpError(401, 'Invalid demo OTP (lab mode: use 123456)');
     let u = s.users.find(x => x.email === email);
-    if (!u) { if (!MOBILE.test(String(b.mobile || ''))) throw bad('A valid 10-digit mobile number is required'); u = { id: gid('u'), email, mobile: String(b.mobile), role: 'student', profile: null }; s.users.push(u); }
-    const token = crypto.randomBytes(24).toString('hex'); s.sessions[token] = u.id;
+    const role = b.role || 'student';
+    if (!['student', 'teacher', 'club', 'admin'].includes(role)) throw bad('Choose student, teacher, club head, or admin');
+    if (u && u.loginEnabled === false) throw new HttpError(403, 'This account has been disabled by an administrator');
+    if (u && u.role === 'admin' && (!b.role || role !== 'admin')) throw new HttpError(403, 'Admin accounts must sign in as admin');
+    if (u && b.role && u.role !== role) throw new HttpError(403, 'This college email is registered for a different role');
+    let profile = null;
+    if (b.role && role === 'student' && !(u && u.demoAccount)) {
+      const name = str(b.name, 'name', 2, 60), branch = str(b.branch, 'branch', 2, 20).toLowerCase();
+      if (!BRANCHES[branch]) throw bad('Choose a valid college branch');
+      const semester = int(b.semester, 'semester', 1, 8), section = str(b.section, 'section', 1, 1).toUpperCase();
+      if (!/^[A-Z]$/.test(section)) throw bad('section must be a letter from A to Z');
+      const admissionYear = int(b.admissionYear, 'year of joining', 2000, new Date().getFullYear());
+      const expected = `${identity(name, 'name')}.${branch}${String(admissionYear).slice(-2)}@bmsce.ac.in`;
+      if (email !== expected) throw bad(`Student email must match ${expected}`);
+      profile = { name, course: BRANCHES[branch], semester, year: Math.ceil(semester / 2), section };
+    } else if (b.role && role === 'teacher' && !(u && u.demoAccount)) {
+      const name = str(b.name, 'teacher name', 2, 60), branch = str(b.branch, 'branch', 2, 20).toLowerCase();
+      if (!BRANCHES[branch]) throw bad('Choose a valid college branch');
+      const section = str(b.section, 'section', 1, 1).toUpperCase();
+      if (!/^[A-Z]$/.test(section)) throw bad('section must be a letter from A to Z');
+      const expected = `${identity(name, 'teacher name')}t@bmsce.ac.in`;
+      if (email !== expected) throw bad('Teacher email must be teachernameT@bmsce.ac.in and match the name entered');
+      profile = { name, course: BRANCHES[branch], section };
+    } else if (b.role && role === 'club' && !(u && u.demoAccount)) {
+      const name = str(b.clubName, 'club name', 2, 60);
+      const expected = `${identity(name, 'club name')}@bmsce.ac.in`;
+      if (email !== expected) throw bad('Club email must be clubname@bmsce.ac.in and match the club name entered');
+      profile = { name };
+    }
+    if (role === 'admin') {
+      if (!u || u.role !== 'admin') throw new HttpError(403, 'Admin accounts must be created by an administrator');
+      const password = typeof b.password === 'string' ? b.password : '';
+      if (password.length < 8 || password.length > 128 || !password.trim()) throw bad('Admin password must be 8-128 characters');
+      if (u.passwordHash) {
+        const actual = Buffer.from(crypto.scryptSync(password, u.passwordSalt, 64).toString('hex'), 'hex');
+        const expected = Buffer.from(u.passwordHash, 'hex');
+        if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) throw new HttpError(401, 'Incorrect admin password');
+      } else {
+        if (b.passwordConfirm !== password) throw bad('Admin passwords do not match');
+        u.passwordSalt = crypto.randomBytes(16).toString('hex');
+        u.passwordHash = crypto.scryptSync(password, u.passwordSalt, 64).toString('hex');
+      }
+    }
+    if (!u) {
+      if (!b.role && !MOBILE.test(String(b.mobile || ''))) throw bad('A valid 10-digit mobile number is required');
+      u = { id: gid('u'), email, mobile: String(b.mobile || ''), role, profile, loginEnabled: true };
+      s.users.push(u);
+    } else if (b.role && profile && !u.demoAccount) {
+      u.profile = profile;
+    }
+    const token = crypto.randomBytes(24).toString('hex'), auditId = gid('login');
+    s.sessions[token] = { userId: u.id, auditId };
+    s.loginHistory.push({ id: auditId, userId: u.id, role: u.role, loginAt: iso(now()), logoutAt: null, endReason: null, sequence: ++s.loginSequence });
     log({ evt: 'login', userId: u.id, role: u.role, outcome: 'ok' });
     return { token, user: pub(u) };
   }
   function auth(token, roles) {
-    const u = s.users.find(x => x.id === s.sessions[token]); if (!u) throw new HttpError(401, 'Not signed in');
+    const session = s.sessions[token], u = session && s.users.find(x => x.id === session.userId); if (!u) throw new HttpError(401, 'Not signed in');
+    if (u.loginEnabled === false) throw new HttpError(403, 'This account has been disabled by an administrator');
     if (roles && !roles.includes(u.role)) throw new HttpError(403, 'Your role cannot do this'); return u;
+  }
+  function logout(token) {
+    const session = s.sessions[token]; if (!session) throw new HttpError(401, 'Not signed in');
+    const u = s.users.find(x => x.id === session.userId), entry = s.loginHistory.find(x => x.id === session.auditId);
+    if (entry && !entry.logoutAt) { entry.logoutAt = iso(now()); entry.endReason = 'logout'; }
+    delete s.sessions[token];
+    if (u) log({ evt: 'logout', userId: u.id, role: u.role, outcome: 'ok' });
+    return { ok: true };
+  }
+  function loginActivity(role) {
+    if (!['student', 'teacher', 'club'].includes(role)) throw bad('Choose student, teacher, or club');
+    const sessions = s.loginHistory.filter(x => x.role === role), userIds = [...new Set(sessions.map(x => x.userId))];
+    return userIds.map(userId => {
+      const u = s.users.find(x => x.id === userId);
+      if (!u) return null;
+      return { id: u.id, name: u.profile?.name || u.email.split('@')[0], email: u.email, role,
+        profile: u.profile || null, loginEnabled: u.loginEnabled !== false,
+        sessions: sessions.filter(x => x.userId === userId).sort((a, b) => b.sequence - a.sequence).map(({ sequence, ...entry }) => entry) };
+    }).filter(Boolean);
+  }
+  function setLoginEnabled(admin, userId, enabled) {
+    if (typeof enabled !== 'boolean') throw bad('enabled must be true or false');
+    const u = s.users.find(x => x.id === userId); if (!u) throw new HttpError(404, 'User not found');
+    if (u.role === 'admin') throw bad('Admin login access cannot be disabled here');
+    u.loginEnabled = enabled;
+    if (!enabled) for (const [token, session] of Object.entries(s.sessions)) if (session.userId === userId) {
+      const entry = s.loginHistory.find(x => x.id === session.auditId);
+      if (entry && !entry.logoutAt) { entry.logoutAt = iso(now()); entry.endReason = 'blocked_by_admin'; }
+      delete s.sessions[token];
+    }
+    log({ evt: 'login_access_changed', actorId: admin.id, userId, enabled });
+    return { id: u.id, loginEnabled: u.loginEnabled };
   }
   function saveProfile(u, b) { if (u.role !== 'student') throw new HttpError(403, 'Only students have profiles'); u.profile = V.profile(b); log({ evt: 'profile_saved', userId: u.id }); return pub(u); }
   function setRole(admin, userId, role) {
@@ -142,11 +254,22 @@ function createCore({ seed = true, quiet = false } = {}) {
     } else if (u.role !== 'admin') a = a.filter(i => i.ownerId === u.id);
     if (q.q) { const k = q.q.toLowerCase(); a = a.filter(i => JSON.stringify([i.title, i.authors, i.summary, i.tags, i.ownerName]).toLowerCase().includes(k)); }
     if (q.tag) a = a.filter(i => (i.tags || []).includes(q.tag.toLowerCase()));
-    return a.map(i => decorate(i, u)).sort((x, y) => (x.startAt || x.createdAt).localeCompare(y.startAt || y.createdAt));
+    return a.map(i => {
+      const item = decorate(i, u);
+      if (type === 'paper' && item.pdfData) { const { pdfData, ...metadata } = item; return metadata; }
+      return item;
+    }).sort((x, y) => (x.startAt || x.createdAt).localeCompare(y.startAt || y.createdAt));
+  }
+  function paperFile(id, u) {
+    const item = find('paper', id);
+    if (u.role === 'student' && item.status !== 'sent') throw new HttpError(404, 'paper not found');
+    if (!['student', 'admin'].includes(u.role) && item.ownerId !== u.id) throw new HttpError(403, 'Only the owner or an admin can access this PDF');
+    if (!item.pdfData) throw new HttpError(404, 'PDF not found');
+    return { pdfName: item.pdfName, pdfData: item.pdfData };
   }
 
   if (seed) { // synthetic data only (mobiles are fake 90000000xx)
-    const mk = (email, role, mobile, profile) => s.users.push({ id: gid('u'), email, mobile, role, profile });
+    const mk = (email, role, mobile, profile) => s.users.push({ id: gid('u'), email, mobile, role, profile, demoAccount: true, loginEnabled: true });
     mk('admin@bmsce.ac.in', 'admin'); mk('teacher1@bmsce.ac.in', 'teacher'); mk('club1@bmsce.ac.in', 'club');
     const P = (name, section) => ({ name, semester: 5, year: 3, course: 'CSE', section });
     mk('student1@bmsce.ac.in', 'student', '9000000001', P('Asha Demo', 'A')); mk('student2@bmsce.ac.in', 'student', '9000000002', P('Ravi Demo', 'B')); mk('newstudent@bmsce.ac.in', 'student', '9000000003', null);
@@ -157,7 +280,7 @@ function createCore({ seed = true, quiet = false } = {}) {
     createItem('notice', by('teacher'), { title: 'Cloud Lab moved to Lab 3', body: 'Synthetic class notice for the CSE 5th-sem Section A lab.', course: 'CSE', semester: 5, section: 'A' });
     createItem('notice', by('teacher'), { title: 'DevOps quiz on Friday', body: 'Synthetic notice for Section B.', course: 'CSE', semester: 5, section: 'B', publishAt: iso(now() + 2 * h) });
   }
-  return { state: s, now, login, auth, saveProfile, setRole, createItem, updateItem, list, setInterest, tick, trigger, advance, run, find, pub, log,
+  return { state: s, now, login, auth, logout, loginActivity, setLoginEnabled, saveProfile, setRole, createItem, updateItem, list, paperFile, setInterest, tick, trigger, advance, run, find, pub, log,
     setFailNext: n => { s.failNext = int(n, 'count', 0, 20); }, resetClock: () => { s.offsetMs = 0; } };
 }
 module.exports = { createCore, HttpError, MILESTONES, MAX_ATTEMPTS, DEMO_OTP };

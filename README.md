@@ -9,8 +9,11 @@ Zero npm dependencies (Node ≥ 18). **All data is synthetic; all notifications 
 npm start          # http://localhost:8080   (PORT env supported; SEED=0 for empty store)
 npm test           # validation, idempotency, retries, status transitions, reminders, log hygiene
 ```
-Demo logins (OTP `123456`, lab mode): `admin@`, `teacher1@`, `club1@`, `student1@`, `student2@`, `newstudent@` + `bmsce.ac.in`.
-A new `@bmsce.ac.in` ID plus a synthetic 10-digit mobile creates a student and triggers profile onboarding.
+Sign in by choosing Student, Teacher, Admin, or Club Head. Students and teachers choose a branch and A-Z section. Branch email codes are Electrical `ee`, CSE `cs`, Biotechnology `bt`, AIML `aiml`, EC `ec`, Data Science `ds`, Cybersecurity `cy`, Mechanical `me`, Aerospace `ar`, Chemical `ch`, CSBS `csbs`, Civil `ce`, and IEEE `ie`. Student email addresses are checked against the entered name, branch code, and year of joining (for example `studentname.cs25@bmsce.ac.in`). Teacher email addresses must end in `T@bmsce.ac.in` and match the entered name; club emails must match the club name. Admin access is limited to provisioned admin accounts. On first admin sign-in, create and confirm a password; later admin sign-ins require that password. Admins can block individual accounts and inspect student, teacher, and club login/logout history from the dashboard.
+
+Teachers and clubs need only a title to publish a research-paper entry; authors, summary, PDF upload (maximum 5 MB), external link, tags, and scheduled publish time are optional. Teachers can also optionally add branch, year of study, semester, and section details to a paper. Published PDFs and links are available to students from **Research Papers**. Uploaded PDFs are kept in the local in-memory store and are cleared when the server restarts.
+
+The local adapter stores data in memory: admin password hashes, access settings, login history, and uploaded PDFs are cleared when the server restarts. A logout time is recorded when a user selects **Sign out**; closing the browser does not send a logout event. Lab mode uses demo OTP `123456`; seeded demo accounts remain available.
 
 ## Native cloud vs local/emulated (labelled in Admin → bottom card too)
 | Concern | Native GCP target | What runs here |

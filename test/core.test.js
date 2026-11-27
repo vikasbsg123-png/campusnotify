@@ -22,6 +22,101 @@ test('first login creates student needing profile', () => {
   c.saveProfile(c.auth(r.token), { name: 'Fresh', semester: 3, year: 2, course: 'ISE', section: 'c' });
   assert.equal(c.auth(r.token).profile.section, 'C');
 });
+test('role-specific signup validates college email identity and completes student profile', () => {
+  const { c } = setup();
+  const student = c.login({ role: 'student', name: 'Student Name', branch: 'cs', semester: '3', section: 'a', admissionYear: '2025', email: 'studentname.cs25@bmsce.ac.in', otp: '123456' });
+  assert.equal(student.user.role, 'student');
+  assert.equal(student.user.profileComplete, true);
+  assert.deepEqual(student.user.profile, { name: 'Student Name', course: 'CSE', semester: 3, year: 2, section: 'A' });
+  assert.throws(() => c.login({ role: 'student', name: 'Student Name', branch: 'bt', semester: '3', section: 'a', admissionYear: '2025', email: 'studentname.cs25@bmsce.ac.in', otp: '123456' }), /Student email must match/);
+  const biotech = c.login({ role: 'student', name: 'Biotech Student', branch: 'bt', semester: '1', section: 'z', admissionYear: '2026', email: 'biotechstudent.bt26@bmsce.ac.in', otp: '123456' });
+  assert.equal(biotech.user.profile.section, 'Z');
+  const aiml = c.login({ role: 'student', name: 'AI Student', branch: 'aiml', semester: '1', section: 'c', admissionYear: '2024', email: 'aistudent.aiml24@bmsce.ac.in', otp: '123456' });
+  assert.equal(aiml.user.profile.course, 'AIML');
+  assert.throws(() => c.login({ role: 'student', name: 'Section Test', branch: 'ie', semester: '1', section: 'AA', admissionYear: '2026', email: 'sectiontest.ie26@bmsce.ac.in', otp: '123456' }), /section/);
+
+  const teacher = c.login({ role: 'teacher', name: 'Teacher Name', branch: 'ec', section: 'z', email: 'teachernameT@bmsce.ac.in', otp: '123456' });
+  const club = c.login({ role: 'club', clubName: 'Robotics Club', email: 'roboticsclub@bmsce.ac.in', otp: '123456' });
+  assert.equal(teacher.user.role, 'teacher');
+  assert.deepEqual(teacher.user.profile, { name: 'Teacher Name', course: 'EC', section: 'Z' });
+  assert.equal(club.user.role, 'club');
+  assert.throws(() => c.login({ role: 'teacher', name: 'Teacher Name', branch: 'ec', section: 'z', email: 'wrong@bmsce.ac.in', otp: '123456' }), /Teacher email must be/);
+  assert.throws(() => c.login({ role: 'admin', email: 'newadmin@bmsce.ac.in', otp: '123456' }), /Admin accounts must be created/);
+});
+test('teacher and club research PDFs are accessible to students after publication', () => {
+  const { c, teacher, club, stu } = setup(), pdfData = `data:application/pdf;base64,${Buffer.from('%PDF-1.4\n% test').toString('base64')}`;
+  const makePaper = (owner, title) => c.createItem('paper', owner, {
+    title, authors: 'CampusNotify team', summary: 'A sample research paper PDF.', link: 'https://example.org/paper', pdfName: `${title}.pdf`, pdfData,
+  });
+  const minimalPaper = c.createItem('paper', teacher, { title: 'Title only paper', draft: true });
+  assert.equal(minimalPaper.authors, '');
+  assert.equal(minimalPaper.summary, '');
+  assert.equal(minimalPaper.link, '');
+  const cohortPaper = c.createItem('paper', teacher, { title: 'Cohort paper', course: 'CSE', year: '3', semester: '5', section: 'a', draft: true });
+  assert.deepEqual([cohortPaper.course, cohortPaper.year, cohortPaper.semester, cohortPaper.section], ['CSE', 3, 5, 'A']);
+  assert.throws(() => c.createItem('paper', teacher, { title: 'Bad branch paper', course: 'UNKNOWN', draft: true }), /valid college branch/);
+  assert.throws(() => c.createItem('paper', teacher, { title: 'Bad section paper', section: 'AA', draft: true }), /section/);
+  const teacherPaper = makePaper(teacher, 'Teacher PDF paper'), clubPaper = makePaper(club, 'Club PDF paper');
+  const studentPapers = c.list('paper', stu);
+  assert.ok(studentPapers.some(x => x.id === teacherPaper.id));
+  assert.ok(studentPapers.some(x => x.id === clubPaper.id));
+  assert.equal(studentPapers.find(x => x.id === teacherPaper.id).pdfName, 'Teacher PDF paper.pdf');
+  assert.equal('pdfData' in studentPapers.find(x => x.id === teacherPaper.id), false);
+  assert.equal(c.paperFile(teacherPaper.id, stu).pdfData, pdfData);
+  assert.equal(c.paperFile(clubPaper.id, stu).pdfName, 'Club PDF paper.pdf');
+  assert.throws(() => c.paperFile(teacherPaper.id, club), /Only the owner or an admin/);
+  const draft = c.createItem('paper', club, {
+    title: 'Unpublished PDF paper', authors: 'CampusNotify team', summary: 'A draft research paper.', pdfName: 'draft.pdf', pdfData, draft: true,
+  });
+  assert.throws(() => c.paperFile(draft.id, stu), /paper not found/);
+
+  c.updateItem('paper', teacherPaper.id, teacher, {
+    title: 'Corrected PDF paper', authors: 'CampusNotify team', summary: 'A corrected research paper.', link: '', tags: [], publishAt: '',
+  });
+  assert.equal(c.paperFile(teacherPaper.id, stu).pdfData, pdfData);
+  assert.throws(() => c.createItem('paper', teacher, {
+    title: 'Invalid PDF paper', authors: 'CampusNotify team', summary: 'An invalid PDF upload.', pdfName: 'paper.pdf',
+    pdfData: `data:application/pdf;base64,${Buffer.from('not a PDF').toString('base64')}`,
+  }), /not a valid PDF/);
+  const largePdf = Buffer.alloc(5 * 1024 * 1024 + 1); largePdf.write('%PDF-');
+  assert.throws(() => c.createItem('paper', teacher, {
+    title: 'Oversized PDF paper', authors: 'CampusNotify team', summary: 'An oversized PDF upload.', pdfName: 'large.pdf',
+    pdfData: `data:application/pdf;base64,${largePdf.toString('base64')}`,
+  }), /5 MB or smaller/);
+});
+test('admin password, individual login access, and login/logout history', () => {
+  const { c } = setup(), admin = c.state.users.find(u => u.role === 'admin');
+  assert.throws(() => c.login({ role: 'admin', email: admin.email, password: 'StrongAdminPass1!', passwordConfirm: 'DifferentPass1!', otp: '123456' }), /passwords do not match/);
+  const adminSession = c.login({ role: 'admin', email: admin.email, password: 'StrongAdminPass1!', passwordConfirm: 'StrongAdminPass1!', otp: '123456' });
+  assert.ok(admin.passwordHash);
+  assert.notEqual(admin.passwordHash, 'StrongAdminPass1!');
+  assert.throws(() => c.login({ role: 'admin', email: admin.email, password: 'WrongPassword1!', otp: '123456' }), /Incorrect admin password/);
+  assert.throws(() => c.login({ email: admin.email, otp: '123456' }), /sign in as admin/);
+
+  const student = c.login({ role: 'student', name: 'History Student', branch: 'cs', semester: '2', section: 'b', admissionYear: '2025', email: 'historystudent.cs25@bmsce.ac.in', otp: '123456' });
+  const activity = c.loginActivity('student').find(x => x.id === student.user.id);
+  assert.equal(activity.name, 'History Student');
+  assert.equal(activity.email, 'historystudent.cs25@bmsce.ac.in');
+  assert.equal(activity.sessions.length, 1);
+  assert.ok(activity.sessions[0].loginAt);
+  assert.equal(activity.sessions[0].logoutAt, null);
+
+  c.logout(student.token);
+  assert.ok(c.loginActivity('student').find(x => x.id === student.user.id).sessions[0].logoutAt);
+  c.setLoginEnabled(admin, student.user.id, false);
+  assert.throws(() => c.auth(student.token), /Not signed in/);
+  assert.throws(() => c.login({ role: 'student', name: 'History Student', branch: 'cs', semester: '2', section: 'b', admissionYear: '2025', email: 'historystudent.cs25@bmsce.ac.in', otp: '123456' }), /disabled by an administrator/);
+  assert.throws(() => c.setLoginEnabled(admin, admin.id, false), /Admin login access cannot be disabled/);
+  c.setLoginEnabled(admin, student.user.id, true);
+  const resumed = c.login({ role: 'student', name: 'History Student', branch: 'cs', semester: '2', section: 'b', admissionYear: '2025', email: 'historystudent.cs25@bmsce.ac.in', otp: '123456' });
+  assert.equal(resumed.user.role, 'student');
+  c.setLoginEnabled(admin, student.user.id, false);
+  const revoked = c.loginActivity('student').find(x => x.id === student.user.id).sessions.find(x => x.endReason === 'blocked_by_admin');
+  assert.equal(revoked.endReason, 'blocked_by_admin');
+  assert.ok(revoked.logoutAt);
+  assert.throws(() => c.auth(resumed.token), /Not signed in/);
+  c.logout(adminSession.token);
+});
 test('scheduled notices stay hidden from students until publish time', () => {
   const { c, teacher, stu } = setup();
   const n = c.createItem('notice', teacher, { title: 'Later', body: 'body', course: 'CSE', semester: 5, section: 'A', publishAt: new Date(c.now() + 2 * H).toISOString() });
@@ -45,6 +140,8 @@ test('notices target course, semester, and section without requiring year', () =
   assert.ok(c.list('notice', stu).some(x => x.id === n.id));
   assert.equal(delivery.audience, 'CSE/S5/A'); assert.equal(deliveryLog.audienceCount, 1);
   assert.throws(() => c.createItem('notice', teacher, { title: 'Bad class time', body: 'Check the time.', course: 'CSE', semester: 5, section: 'A', classTime: '25:99' }), /classTime/);
+  assert.throws(() => c.createItem('notice', teacher, { title: 'Bad branch', body: 'Choose a listed branch.', course: 'UNKNOWN', semester: 5, section: 'A' }), /valid college branch/);
+  assert.throws(() => c.createItem('notice', teacher, { title: 'Bad section', body: 'Choose one section.', course: 'CSE', semester: 5, section: 'AA' }), /section/);
 });
 test('idempotency: duplicate triggers never duplicate delivery', () => {
   const { c, club } = setup(); const e = ev(c, club); const t = pubTask(c, e);
