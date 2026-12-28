@@ -71,66 +71,111 @@ function createCore({ seed = true, quiet = false } = {}) {
     s.logs.push(entry); if (s.logs.length > 1000) s.logs.shift(); if (!quiet) console.log(JSON.stringify(entry)); return entry; };
   const pub = u => u && ({ id: u.id, role: u.role, profile: u.profile, profileComplete: !!u.profile || u.role !== 'student', emailHint: u.email.split('@')[0].slice(0, 3) + '***', mobileMasked: u.mobile ? '******' + u.mobile.slice(-2) : null });
 
+  function checkPassword(u, b, label, requireConfirmation = true) {
+    const password = typeof b.password === 'string' ? b.password : '';
+    if (password.length < 8 || password.length > 128 || !password.trim()) throw bad(`${label} password must be 8-128 characters`);
+    if (u.passwordHash) {
+      const actual = Buffer.from(crypto.scryptSync(password, u.passwordSalt, 64).toString('hex'), 'hex');
+      const expected = Buffer.from(u.passwordHash, 'hex');
+      if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) throw new HttpError(401, `Incorrect ${label.toLowerCase()} password`);
+    } else {
+      if (requireConfirmation && b.passwordConfirm !== password) throw bad(`${label} passwords do not match`);
+      u.passwordSalt = crypto.randomBytes(16).toString('hex');
+      u.passwordHash = crypto.scryptSync(password, u.passwordSalt, 64).toString('hex');
+    }
+  }
+
   function login(b) {
     const email = String(b.email || '').trim().toLowerCase();
     if (!EMAIL.test(email)) throw bad('Use your college Gmail/Workspace ID (name@bmsce.ac.in)');
-    if (String(b.otp) !== DEMO_OTP) throw new HttpError(401, 'Invalid demo OTP (lab mode: use 123456)');
     let u = s.users.find(x => x.email === email);
     const role = b.role || 'student';
     if (!['student', 'teacher', 'club', 'admin'].includes(role)) throw bad('Choose student, teacher, club head, or admin');
     if (u && u.loginEnabled === false) throw new HttpError(403, 'This account has been disabled by an administrator');
     if (u && u.role === 'admin' && (!b.role || role !== 'admin')) throw new HttpError(403, 'Admin accounts must sign in as admin');
     if (u && b.role && u.role !== role) throw new HttpError(403, 'This college email is registered for a different role');
+    if (role === 'teacher' && !u) throw new HttpError(403, 'Teacher accounts must be created by an administrator');
+    if (role === 'club' && !u) throw new HttpError(403, 'Club accounts must be created by an administrator');
+    const firstSignIn = role === 'student' ? !u || !u.profile : !!u && !u.passwordHash;
+    if (firstSignIn && String(b.otp) !== DEMO_OTP) throw new HttpError(401, 'Invalid demo OTP on first sign-in (lab mode: use 123456)');
     let profile = null;
-    if (b.role && role === 'student' && !(u && u.demoAccount)) {
-      const name = str(b.name, 'name', 2, 60), branch = str(b.branch, 'branch', 2, 20).toLowerCase();
+    if (b.role && role === 'student') {
+      const name = str(b.name, 'name', 2, 60);
+      if (u && u.profile) {
+        if (!u.demoAccount) {
+          const submittedName = identity(name, 'name');
+          const accountName = u.studentIdentityName || identity(u.profile.name, 'name');
+          if (submittedName !== accountName) throw bad('Student name must match the name used during first sign-in');
+          if (!u.studentIdentityName) u.studentIdentityName = accountName;
+        }
+      } else {
+        const branch = str(b.branch, 'branch', 2, 20).toLowerCase();
+        if (!BRANCHES[branch]) throw bad('Choose a valid college branch');
+        const semester = int(b.semester, 'semester', 1, 8), section = str(b.section, 'section', 1, 1).toUpperCase();
+        if (!/^[A-Z]$/.test(section)) throw bad('section must be a letter from A to Z');
+        const admissionYear = int(b.admissionYear, 'year of joining', 2000, new Date().getFullYear());
+        const expected = `${identity(name, 'name')}.${branch}${String(admissionYear).slice(-2)}@bmsce.ac.in`;
+        if (!(u && u.demoAccount) && email !== expected) throw bad(`Student email must match ${expected}`);
+        profile = { name, course: BRANCHES[branch], semester, year: Math.ceil(semester / 2), section };
+      }
+    } else if (b.role && role === 'teacher') {
+      const name = str(b.name, 'teacher name', 2, 60);
+      const savedBranch = u && u.profile && Object.keys(BRANCHES).find(code => BRANCHES[code] === u.profile.course);
+      const branch = b.branch ? str(b.branch, 'branch', 2, 20).toLowerCase() : savedBranch;
       if (!BRANCHES[branch]) throw bad('Choose a valid college branch');
-      const semester = int(b.semester, 'semester', 1, 8), section = str(b.section, 'section', 1, 1).toUpperCase();
-      if (!/^[A-Z]$/.test(section)) throw bad('section must be a letter from A to Z');
-      const admissionYear = int(b.admissionYear, 'year of joining', 2000, new Date().getFullYear());
-      const expected = `${identity(name, 'name')}.${branch}${String(admissionYear).slice(-2)}@bmsce.ac.in`;
-      if (email !== expected) throw bad(`Student email must match ${expected}`);
-      profile = { name, course: BRANCHES[branch], semester, year: Math.ceil(semester / 2), section };
-    } else if (b.role && role === 'teacher' && !(u && u.demoAccount)) {
-      const name = str(b.name, 'teacher name', 2, 60), branch = str(b.branch, 'branch', 2, 20).toLowerCase();
-      if (!BRANCHES[branch]) throw bad('Choose a valid college branch');
-      const section = str(b.section, 'section', 1, 1).toUpperCase();
-      if (!/^[A-Z]$/.test(section)) throw bad('section must be a letter from A to Z');
-      const expected = `${identity(name, 'teacher name')}t@bmsce.ac.in`;
-      if (email !== expected) throw bad('Teacher email must be teachernameT@bmsce.ac.in and match the name entered');
-      profile = { name, course: BRANCHES[branch], section };
+      const expected = `${identity(name, 'teacher name')}@bmsce.ac.in`;
+      if (!(u && u.demoAccount) && email !== expected) throw bad('Teacher email must be teachername@bmsce.ac.in and match the name entered');
+      profile = { name, course: BRANCHES[branch] };
     } else if (b.role && role === 'club' && !(u && u.demoAccount)) {
       const name = str(b.clubName, 'club name', 2, 60);
       const expected = `${identity(name, 'club name')}@bmsce.ac.in`;
-      if (email !== expected) throw bad('Club email must be clubname@bmsce.ac.in and match the club name entered');
+      if (email !== expected) throw bad('Club email must match the club name, for example clubname@bmsce.ac.in');
       profile = { name };
     }
     if (role === 'admin') {
       if (!u || u.role !== 'admin') throw new HttpError(403, 'Admin accounts must be created by an administrator');
-      const password = typeof b.password === 'string' ? b.password : '';
-      if (password.length < 8 || password.length > 128 || !password.trim()) throw bad('Admin password must be 8-128 characters');
-      if (u.passwordHash) {
-        const actual = Buffer.from(crypto.scryptSync(password, u.passwordSalt, 64).toString('hex'), 'hex');
-        const expected = Buffer.from(u.passwordHash, 'hex');
-        if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) throw new HttpError(401, 'Incorrect admin password');
-      } else {
-        if (b.passwordConfirm !== password) throw bad('Admin passwords do not match');
-        u.passwordSalt = crypto.randomBytes(16).toString('hex');
-        u.passwordHash = crypto.scryptSync(password, u.passwordSalt, 64).toString('hex');
-      }
+      checkPassword(u, b, 'Admin');
     }
+    if (role === 'teacher') checkPassword(u, b, 'Teacher');
+    if (role === 'club') checkPassword(u, b, 'Club');
     if (!u) {
       if (!b.role && !MOBILE.test(String(b.mobile || ''))) throw bad('A valid 10-digit mobile number is required');
       u = { id: gid('u'), email, mobile: String(b.mobile || ''), role, profile, loginEnabled: true };
+      if (role === 'student' && profile) u.studentIdentityName = identity(profile.name, 'name');
       s.users.push(u);
-    } else if (b.role && profile && !u.demoAccount) {
+    } else if (b.role && profile && (!u.demoAccount || role === 'teacher' || (role === 'student' && !u.profile))) {
       u.profile = profile;
+      if (role === 'student' && !u.studentIdentityName) u.studentIdentityName = identity(profile.name, 'name');
     }
     const token = crypto.randomBytes(24).toString('hex'), auditId = gid('login');
     s.sessions[token] = { userId: u.id, auditId };
     s.loginHistory.push({ id: auditId, userId: u.id, role: u.role, loginAt: iso(now()), logoutAt: null, endReason: null, sequence: ++s.loginSequence });
     log({ evt: 'login', userId: u.id, role: u.role, outcome: 'ok' });
     return { token, user: pub(u) };
+  }
+  function teacherSignInStatus(rawEmail) {
+    const email = String(rawEmail || '').trim().toLowerCase();
+    if (!EMAIL.test(email)) throw bad('Enter a valid college teacher email');
+    const user = s.users.find(u => u.email === email && u.role === 'teacher');
+    return { firstSignIn: !!user && !user.passwordHash };
+  }
+  function studentSignInStatus(rawEmail) {
+    const email = String(rawEmail || '').trim().toLowerCase();
+    if (!EMAIL.test(email)) throw bad('Enter a valid college student email');
+    const user = s.users.find(u => u.email === email && u.role === 'student');
+    return { firstSignIn: !user || !user.profile };
+  }
+  function adminSignInStatus(rawEmail) {
+    const email = String(rawEmail || '').trim().toLowerCase();
+    if (!EMAIL.test(email)) throw bad('Enter a valid college admin email');
+    const user = s.users.find(u => u.email === email && u.role === 'admin');
+    return { firstSignIn: !!user && !user.passwordHash };
+  }
+  function clubSignInStatus(rawEmail) {
+    const email = String(rawEmail || '').trim().toLowerCase();
+    if (!EMAIL.test(email)) throw bad('Enter a valid college club email');
+    const user = s.users.find(u => u.email === email && u.role === 'club');
+    return { firstSignIn: !!user && !user.passwordHash };
   }
   function auth(token, roles) {
     const session = s.sessions[token], u = session && s.users.find(x => x.id === session.userId); if (!u) throw new HttpError(401, 'Not signed in');
@@ -175,6 +220,50 @@ function createCore({ seed = true, quiet = false } = {}) {
     const u = s.users.find(x => x.id === userId); if (!u) throw new HttpError(404, 'User not found'); if (u.id === admin.id) throw bad('Admins cannot change their own role');
     const from = u.role; u.role = role; log({ evt: 'role_changed', actorId: admin.id, userId, from, to: role }); return pub(u);
   }
+  function createAdmin(admin, b) {
+    if (!admin || admin.role !== 'admin') throw new HttpError(403, 'Only an admin can create admin accounts');
+    const email = str(b.email, 'Admin email', 3, 254).toLowerCase();
+    if (!EMAIL.test(email)) throw bad('Use a college email address (name@bmsce.ac.in)');
+    if (s.users.some(u => u.email === email)) throw new HttpError(409, 'An account with this email already exists');
+    const user = { id: gid('u'), email, role: 'admin', profile: null, loginEnabled: true };
+    s.users.push(user);
+    log({ evt: 'admin_created', actorId: admin.id, userId: user.id });
+    return pub(user);
+  }
+  function createTeacher(admin, b) {
+    if (!admin || admin.role !== 'admin') throw new HttpError(403, 'Only an admin can create teacher accounts');
+    const email = str(b.email, 'Teacher email', 3, 254).toLowerCase();
+    if (!EMAIL.test(email) || !/^[a-z0-9]+@bmsce\.ac\.in$/.test(email)) throw bad('Teacher email must use the name@bmsce.ac.in format');
+    if (s.users.some(u => u.email === email)) throw new HttpError(409, 'An account with this email already exists');
+    const user = { id: gid('u'), email, role: 'teacher', profile: null, loginEnabled: true };
+    s.users.push(user);
+    log({ evt: 'teacher_access_granted', actorId: admin.id, userId: user.id });
+    return pub(user);
+  }
+  function createClub(admin, b) {
+    if (!admin || admin.role !== 'admin') throw new HttpError(403, 'Only an admin can create club accounts');
+    const email = str(b.email, 'Club email', 3, 254).toLowerCase();
+    if (!EMAIL.test(email) || !/^[a-z0-9]+@bmsce\.ac\.in$/.test(email)) throw bad('Club email must use the clubname@bmsce.ac.in format');
+    if (s.users.some(u => u.email === email)) throw new HttpError(409, 'An account with this email already exists');
+    const user = { id: gid('u'), email, role: 'club', profile: null, loginEnabled: true };
+    s.users.push(user);
+    log({ evt: 'club_access_granted', actorId: admin.id, userId: user.id });
+    return pub(user);
+  }
+  function resetAdminPassword(admin, userId) {
+    if (!admin || admin.role !== 'admin') throw new HttpError(403, 'Only an admin can reset admin passwords');
+    const user = s.users.find(u => u.id === userId && u.role === 'admin');
+    if (!user) throw new HttpError(404, 'Admin not found');
+    if (!user.passwordHash) throw new HttpError(409, 'Password is not set; the admin will create one on first sign-in');
+    delete user.passwordHash; delete user.passwordSalt;
+    for (const [token, session] of Object.entries(s.sessions)) if (session.userId === userId) {
+      const entry = s.loginHistory.find(x => x.id === session.auditId);
+      if (entry && !entry.logoutAt) { entry.logoutAt = iso(now()); entry.endReason = 'password_reset'; }
+      delete s.sessions[token];
+    }
+    log({ evt: 'admin_password_reset', actorId: admin.id, userId });
+    return { id: userId, passwordReset: true };
+  }
 
   const find = (type, id) => { const i = coll[type].find(x => x.id === id); if (!i) throw new HttpError(404, type + ' not found'); return i; };
   function createItem(type, u, b) {
@@ -189,6 +278,15 @@ function createCore({ seed = true, quiet = false } = {}) {
     Object.assign(item, V[type](b, now(), false)); item.version++; item.updatedAt = iso();
     item.history.push({ at: iso(), by: u.id, version: item.version, change: 'corrected' }); log({ evt: 'item_updated', type, itemId: id, version: item.version, actorId: u.id });
     if (item.status !== 'draft' || b.publish) schedule(item); return item;
+  }
+  function deleteItem(type, id, u) {
+    if (!coll[type]) throw bad('Unknown item type');
+    const item = find(type, id); if (item.ownerId !== u.id && u.role !== 'admin') throw new HttpError(403, 'Only the owner or an admin can delete this');
+    cancel(t => t.refType === type && t.refId === id);
+    if (type === 'event') for (let i = s.interests.length - 1; i >= 0; i--) if (s.interests[i].eventId === id) s.interests.splice(i, 1);
+    coll[type].splice(coll[type].indexOf(item), 1);
+    log({ evt: 'item_deleted', type, itemId: id, actorId: u.id });
+    return { id, type, deleted: true };
   }
   function schedule(item) {
     cancel(t => t.kind === 'publish' && t.refId === item.id);
@@ -280,7 +378,7 @@ function createCore({ seed = true, quiet = false } = {}) {
     createItem('notice', by('teacher'), { title: 'Cloud Lab moved to Lab 3', body: 'Synthetic class notice for the CSE 5th-sem Section A lab.', course: 'CSE', semester: 5, section: 'A' });
     createItem('notice', by('teacher'), { title: 'DevOps quiz on Friday', body: 'Synthetic notice for Section B.', course: 'CSE', semester: 5, section: 'B', publishAt: iso(now() + 2 * h) });
   }
-  return { state: s, now, login, auth, logout, loginActivity, setLoginEnabled, saveProfile, setRole, createItem, updateItem, list, paperFile, setInterest, tick, trigger, advance, run, find, pub, log,
+  return { state: s, now, login, studentSignInStatus, adminSignInStatus, teacherSignInStatus, clubSignInStatus, auth, logout, loginActivity, setLoginEnabled, saveProfile, setRole, createAdmin, createTeacher, createClub, resetAdminPassword, createItem, updateItem, deleteItem, list, paperFile, setInterest, tick, trigger, advance, run, find, pub, log,
     setFailNext: n => { s.failNext = int(n, 'count', 0, 20); }, resetClock: () => { s.offsetMs = 0; } };
 }
 module.exports = { createCore, HttpError, MILESTONES, MAX_ATTEMPTS, DEMO_OTP };

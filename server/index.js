@@ -20,6 +20,10 @@ function handle(req, url, body) {
   const A = roles => core.auth(token, roles); let r;
   if (p === '/api/health') return { ok: true, time: new Date(core.now()).toISOString() };
   if (p === '/api/login' && m === 'POST') return core.login(body);
+  if (p === '/api/student/sign-in-status' && m === 'POST') return core.studentSignInStatus(body.email);
+  if (p === '/api/admin/sign-in-status' && m === 'POST') return core.adminSignInStatus(body.email);
+  if (p === '/api/teacher/sign-in-status' && m === 'POST') return core.teacherSignInStatus(body.email);
+  if (p === '/api/club/sign-in-status' && m === 'POST') return core.clubSignInStatus(body.email);
   if (p === '/api/logout' && m === 'POST') return core.logout(token);
   if (p === '/api/me') return core.pub(A());
   if (p === '/api/profile' && m === 'PUT') return core.saveProfile(A(), body);
@@ -33,12 +37,17 @@ function handle(req, url, body) {
     if (!r[2] && m === 'GET') return core.list(type, u, q);
     if (!r[2] && m === 'POST') return core.createItem(type, u, body);
     if (r[2] && m === 'GET') { const item = core.list(type, u).find(i => i.id === r[2]); if (!item) throw new HttpError(404, type + ' not found'); return item; }
+    if (r[2] && m === 'DELETE' && ['event', 'paper'].includes(type)) return core.deleteItem(type, r[2], A(['teacher', 'club', 'admin']));
     if (r[2] && m === 'PUT') return core.updateItem(type, r[2], u, body); }
   if (p.startsWith('/api/admin/')) { const admin = A(['admin']), s = core.state;
-    if (p === '/api/admin/users') return s.users.map(u => ({ ...core.pub(u), email: u.email.replace(/^(.{3}).*@/, '$1***@'), loginEnabled: u.loginEnabled !== false }));
+    if (p === '/api/admin/users' && m === 'GET') return s.users.map(u => ({ ...core.pub(u), email: u.email.replace(/^(.{3}).*@/, '$1***@'), loginEnabled: u.loginEnabled !== false, passwordSet: u.role === 'admin' && !!u.passwordHash }));
+    if (p === '/api/admin/users' && m === 'POST') return core.createAdmin(admin, body);
+    if (p === '/api/admin/teachers' && m === 'POST') return core.createTeacher(admin, body);
+    if (p === '/api/admin/clubs' && m === 'POST') return core.createClub(admin, body);
     if (p === '/api/admin/logins') return core.loginActivity(q.role || 'student');
     if ((r = p.match(/^\/api\/admin\/users\/([\w-]+)\/access$/)) && m === 'PUT') return core.setLoginEnabled(admin, r[1], body.enabled);
     if ((r = p.match(/^\/api\/admin\/users\/([\w-]+)\/role$/)) && m === 'PUT') return core.setRole(admin, r[1], body.role);
+    if ((r = p.match(/^\/api\/admin\/users\/([\w-]+)\/password$/)) && m === 'PUT') return core.resetAdminPassword(admin, r[1]);
     if (p === '/api/admin/logs') return s.logs.slice(-200).reverse();
     if (p === '/api/admin/deliveries') return Object.values(s.deliveries).slice(-100).reverse();
     if (p === '/api/admin/tasks') return { tasks: s.tasks.slice(-100).reverse(), clockOffsetMin: Math.round(s.offsetMs / 60000), failNext: s.failNext, now: new Date(core.now()).toISOString() };
